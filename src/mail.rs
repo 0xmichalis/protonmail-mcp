@@ -927,15 +927,15 @@ mod tests {
     fn filters_match_decoded_text_without_regard_to_case() {
         let row = summary(
             Some("Τιμολόγιο – Café receipt"),
-            Some("Μιχάλης Καργάκης"),
+            Some("Ελένη Παππά"),
             Some("Billing@Example.test"),
         );
         let matches = |from, subject| filter(from, subject, 0..1).matches(&row);
         assert!(matches(None, None));
         assert!(matches(None, Some("τιμολόγιο – CAFÉ")));
-        assert!(matches(Some("μιχάλης"), None));
+        assert!(matches(Some("ελένη"), None));
         assert!(matches(Some("billing@example"), None));
-        assert!(matches(Some("Καργάκης <billing@"), Some("receipt")));
+        assert!(matches(Some("Παππά <billing@"), Some("receipt")));
         assert!(!matches(Some("billing"), Some("invoice")));
         assert!(!matches(Some("accounting"), None));
 
