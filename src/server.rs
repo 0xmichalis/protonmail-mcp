@@ -4,7 +4,7 @@ use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use tokio::sync::Semaphore;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 use crate::REQUEST_TIMEOUT;
 use crate::bridge::{Bridge, BridgeError};
@@ -45,7 +45,7 @@ impl MailServer {
 
     #[tool(
         name = "protonmail_search_messages",
-        description = "Search one Proton Mail folder by sender, subject, or arrival date. Returns newest metadata first within a bounded UID window. Follow next_cursor with the same filters, even if the page is empty.",
+        description = "Search one Proton Mail folder by sender, subject, or arrival date. Sender and subject filters match decoded text, ignoring case. Returns metadata, newest arrival first. A page can hold fewer rows than limit, or none, while more remain: repeat the call with next_cursor and the same filters until next_cursor is null. A folder of more than 32,768 messages is searched in sections, newest first within each.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -58,7 +58,11 @@ impl MailServer {
         Parameters(args): Parameters<SearchArgs>,
     ) -> Result<Json<SearchResult>, CallToolResult> {
         let search = args.validate().map_err(tool_error)?;
-        self.run(|bridge| mail::search(bridge, search)).await
+        // A search that is still reading headers by then returns the page it
+        // has, which leaves the other half of the timeout for its last read.
+        let finish_by = Instant::now() + REQUEST_TIMEOUT / 2;
+        self.run(|bridge| mail::search(bridge, search, finish_by))
+            .await
     }
 
     #[tool(
