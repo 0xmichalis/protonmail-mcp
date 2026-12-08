@@ -1,0 +1,14 @@
+name: Security Audit
+
+on:
+  schedule:
+    - cron: "41 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  audit:
+    uses: 0xmichalis/repo-tooling/.github/workflows/rust-audit.yml@d4f4c5b6fac20dbb0bb4cf85f5280d6948c4a3c8 # v1.1.0

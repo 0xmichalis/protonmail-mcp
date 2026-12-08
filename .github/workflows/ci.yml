@@ -1,0 +1,14 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: 0xmichalis/repo-tooling/.github/workflows/rust-ci.yml@d4f4c5b6fac20dbb0bb4cf85f5280d6948c4a3c8 # v1.1.0

@@ -1,0 +1,155 @@
+use imap_next::client::{Client, Event, Options};
+use imap_next::imap_types::command::{Command, CommandBody};
+use imap_next::imap_types::core::Tag;
+use imap_next::imap_types::response::{Code, Data, GreetingKind, Status, StatusKind};
+use imap_next::stream::Stream;
+use thiserror::Error;
+use tokio::net::TcpStream;
+use tokio_rustls::rustls::pki_types::ServerName;
+
+use crate::config::{BridgeEndpoint, Credentials};
+
+const MAX_RESPONSE_BYTES: u32 = 600 * 1024;
+const MAX_COMMAND_EVENTS: usize = 512;
+
+#[derive(Clone, Copy, Debug, Error)]
+pub enum BridgeError {
+    #[error("Could not connect to Proton Mail Bridge on loopback")]
+    Connect,
+    #[error("Proton Mail Bridge did not accept STARTTLS")]
+    StartTls,
+    #[error("Bridge TLS verification failed. Check the exported Bridge certificate")]
+    Tls,
+    #[error("Bridge login failed. Check the Bridge-generated IMAP credentials")]
+    Login,
+    #[error("Bridge rejected the IMAP command")]
+    Rejected,
+    #[error("Bridge returned an unexpected IMAP response")]
+    Protocol,
+    #[error("Bridge returned too many IMAP responses")]
+    ResponseLimit,
+    #[error("Bridge did not open this mailbox read-only")]
+    ReadOnlyRequired,
+    #[error("Mailbox UIDVALIDITY changed. Search again for current message IDs")]
+    StaleUidValidity,
+    #[error("The requested message no longer exists in this mailbox")]
+    MessageMissing,
+    #[error("{0}")]
+    InvalidInput(&'static str),
+}
+
+pub enum Reply {
+    Data(Data<'static>),
+    Code(Code<'static>),
+}
+
+pub struct Bridge {
+    stream: Stream,
+    client: Client,
+    next_tag: u32,
+}
+
+impl Bridge {
+    async fn connect(endpoint: &BridgeEndpoint) -> Result<Self, BridgeError> {
+        let tcp = TcpStream::connect(endpoint.address)
+            .await
+            .map_err(|_| BridgeError::Connect)?;
+        let mut initial = Self::new(Stream::insecure(tcp), false);
+        match initial.stream.next(&mut initial.client).await {
+            Ok(Event::GreetingReceived { greeting }) if greeting.kind == GreetingKind::Ok => {}
+            _ => return Err(BridgeError::StartTls),
+        }
+        initial
+            .command(CommandBody::StartTLS, |_| Ok(()))
+            .await
+            .map_err(|_| BridgeError::StartTls)?;
+
+        let tcp: TcpStream = initial.stream.into();
+        let name = ServerName::IpAddress((*endpoint.address.ip()).into());
+        let tls = endpoint
+            .tls
+            .connect(name, tcp)
+            .await
+            .map_err(|_| BridgeError::Tls)?;
+        Ok(Self::new(Stream::tls(tls.into()), true))
+    }
+
+    pub async fn login(
+        endpoint: &BridgeEndpoint,
+        credentials: &Credentials,
+    ) -> Result<Self, BridgeError> {
+        let mut bridge = Self::connect(endpoint).await?;
+        let command =
+            CommandBody::login(credentials.username.clone(), credentials.password.clone())
+                .map_err(|_| BridgeError::Login)?;
+        bridge
+            .command(command, |_| Ok(()))
+            .await
+            .map_err(|_| BridgeError::Login)?;
+        Ok(bridge)
+    }
+
+    fn new(stream: Stream, discard_greeting: bool) -> Self {
+        let mut options = Options::default();
+        options.discard_greeting = discard_greeting;
+        options.max_response_size = MAX_RESPONSE_BYTES;
+        Self {
+            stream,
+            client: Client::new(options),
+            next_tag: 1,
+        }
+    }
+
+    pub async fn command(
+        &mut self,
+        body: CommandBody<'static>,
+        mut on_reply: impl FnMut(Reply) -> Result<(), BridgeError>,
+    ) -> Result<(), BridgeError> {
+        let tag = Tag::try_from(format!("M{}", self.next_tag)).expect("numeric IMAP tag");
+        self.next_tag += 1;
+        self.client.enqueue_command(Command {
+            tag: tag.clone(),
+            body,
+        });
+
+        for _ in 0..MAX_COMMAND_EVENTS {
+            let event = self
+                .stream
+                .next(&mut self.client)
+                .await
+                .map_err(|_| BridgeError::Protocol)?;
+            match event {
+                Event::CommandSent { .. } => {}
+                Event::DataReceived { data } => on_reply(Reply::Data(data))?,
+                Event::StatusReceived {
+                    status: Status::Untagged(body),
+                } => {
+                    if let Some(code) = body.code {
+                        on_reply(Reply::Code(code))?;
+                    }
+                }
+                Event::StatusReceived {
+                    status: Status::Tagged(reply),
+                } if reply.tag == tag => {
+                    if reply.body.kind != StatusKind::Ok {
+                        return Err(BridgeError::Rejected);
+                    }
+                    if let Some(code) = reply.body.code {
+                        on_reply(Reply::Code(code))?;
+                    }
+                    return Ok(());
+                }
+                Event::CommandRejected { .. } => return Err(BridgeError::Rejected),
+                _ => return Err(BridgeError::Protocol),
+            }
+        }
+        Err(BridgeError::ResponseLimit)
+    }
+}
+
+pub async fn check(endpoint: &BridgeEndpoint) -> Result<(), BridgeError> {
+    Bridge::connect(endpoint)
+        .await?
+        .command(CommandBody::Capability, |_| Ok(()))
+        .await
+}
