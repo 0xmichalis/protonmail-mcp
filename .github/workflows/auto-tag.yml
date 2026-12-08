@@ -1,0 +1,29 @@
+name: Auto Tag on Version Bump
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: auto-tag
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  auto-tag:
+    name: Detect version bumps and create tags
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: 0xmichalis/repo-tooling/actions/cargo-tag@d4f4c5b6fac20dbb0bb4cf85f5280d6948c4a3c8 # v1.1.0
+        with:
+          before-sha: ${{ github.event.before }}
+          token: ${{ github.token }}
