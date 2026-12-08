@@ -54,6 +54,8 @@ impl Bridge {
         let tcp = TcpStream::connect(endpoint.address)
             .await
             .map_err(|_| BridgeError::Connect)?;
+        // Nagle's algorithm delays these small command writes by about 40 ms each.
+        tcp.set_nodelay(true).map_err(|_| BridgeError::Connect)?;
         let mut initial = Self::new(Stream::insecure(tcp), false);
         match initial.stream.next(&mut initial.client).await {
             Ok(Event::GreetingReceived { greeting }) if greeting.kind == GreetingKind::Ok => {}
