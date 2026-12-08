@@ -10,7 +10,8 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use crate::config::{BridgeEndpoint, Credentials};
 
 const MAX_RESPONSE_BYTES: u32 = 600 * 1024;
-const MAX_COMMAND_EVENTS: usize = 512;
+/// Events one command may produce, unless it asks for more data than that.
+pub const MAX_COMMAND_EVENTS: usize = 512;
 
 #[derive(Clone, Copy, Debug, Error)]
 pub enum BridgeError {
@@ -28,6 +29,8 @@ pub enum BridgeError {
     Protocol,
     #[error("Bridge returned too many IMAP responses")]
     ResponseLimit,
+    #[error("Bridge could not open this mailbox. Use a mailbox name from protonmail_list_folders")]
+    MailboxUnavailable,
     #[error("Bridge did not open this mailbox read-only")]
     ReadOnlyRequired,
     #[error("Mailbox UIDVALIDITY changed. Search again for current message IDs")]
@@ -62,7 +65,7 @@ impl Bridge {
             _ => return Err(BridgeError::StartTls),
         }
         initial
-            .command(CommandBody::StartTLS, |_| Ok(()))
+            .command(CommandBody::StartTLS, MAX_COMMAND_EVENTS, |_| Ok(()))
             .await
             .map_err(|_| BridgeError::StartTls)?;
 
@@ -85,7 +88,7 @@ impl Bridge {
             CommandBody::login(credentials.username.clone(), credentials.password.clone())
                 .map_err(|_| BridgeError::Login)?;
         bridge
-            .command(command, |_| Ok(()))
+            .command(command, MAX_COMMAND_EVENTS, |_| Ok(()))
             .await
             .map_err(|_| BridgeError::Login)?;
         Ok(bridge)
@@ -105,6 +108,7 @@ impl Bridge {
     pub async fn command(
         &mut self,
         body: CommandBody<'static>,
+        max_events: usize,
         mut on_reply: impl FnMut(Reply) -> Result<(), BridgeError>,
     ) -> Result<(), BridgeError> {
         let tag = Tag::try_from(format!("M{}", self.next_tag)).expect("numeric IMAP tag");
@@ -114,7 +118,7 @@ impl Bridge {
             body,
         });
 
-        for _ in 0..MAX_COMMAND_EVENTS {
+        for _ in 0..max_events {
             let event = self
                 .stream
                 .next(&mut self.client)
@@ -152,6 +156,6 @@ impl Bridge {
 pub async fn check(endpoint: &BridgeEndpoint) -> Result<(), BridgeError> {
     Bridge::connect(endpoint)
         .await?
-        .command(CommandBody::Capability, |_| Ok(()))
+        .command(CommandBody::Capability, MAX_COMMAND_EVENTS, |_| Ok(()))
         .await
 }

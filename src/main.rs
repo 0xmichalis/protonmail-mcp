@@ -2,6 +2,7 @@ mod bridge;
 mod config;
 mod mail;
 mod server;
+mod utf7;
 
 use std::env;
 use std::process::ExitCode;
