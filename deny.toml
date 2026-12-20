@@ -26,6 +26,14 @@ allow = [
 confidence-threshold = 0.8
 private = { ignore = true }
 
+# The first-party package is licensed separately from its dependencies.
+exceptions = [{ name = "protonmail-mcp", allow = ["LicenseRef-MITNC-1.0"] }]
+
+[[licenses.clarify]]
+crate = "protonmail-mcp"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "LICENSE", hash = 0x280cf604 }]
+
 [bans]
 # Transitive crates appear at multiple versions; flag, don't fail.
 multiple-versions = "warn"
