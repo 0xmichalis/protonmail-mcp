@@ -3,7 +3,7 @@ name = "protonmail-mcp"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
-license = "MIT"
+license-file = "LICENSE"
 description = "Read-only MCP server for Proton Mail Bridge"
 readme = "README.md"
 

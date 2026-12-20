@@ -92,4 +92,4 @@ cargo test --locked --all-features
 Tests use an ephemeral TLS IMAP fixture and synthetic messages. The GitHub
 workflows use [shared repository tooling](https://github.com/0xmichalis/repo-tooling).
 
-Licensed under [MIT](LICENSE).
+Licensed under [MITNC-1.0](LICENSE). Third-party code and notices remain under their original terms.
