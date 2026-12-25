@@ -2,6 +2,7 @@ mod bridge;
 mod config;
 mod draft;
 mod mail;
+mod markup;
 mod server;
 mod utf7;
 

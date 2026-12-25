@@ -37,7 +37,7 @@ const DEFAULT_MATCHES: u8 = 15;
 const MAX_HEADER_BYTES: u32 = 8 * 1024;
 const MAX_ATTRIBUTE_BYTES: usize = 512;
 const MAX_SENDERS: usize = 8;
-const MAX_MESSAGE_BYTES: u32 = 512 * 1024;
+pub const MAX_MESSAGE_BYTES: u32 = 512 * 1024;
 const MAX_TEXT_BYTES: usize = 16 * 1024;
 
 #[derive(Serialize, JsonSchema)]
@@ -236,13 +236,13 @@ fn day_start(value: &str) -> Result<i64, BridgeError> {
     Ok(date.and_time(NaiveTime::MIN).and_utc().timestamp())
 }
 
-struct MailboxState {
-    validity: NonZeroU32,
+pub struct MailboxState {
+    pub validity: NonZeroU32,
     next_uid: NonZeroU32,
     exists: u32,
 }
 
-async fn examine(
+pub async fn examine(
     bridge: &mut Bridge,
     mailbox: Mailbox<'static>,
 ) -> Result<MailboxState, BridgeError> {
@@ -702,7 +702,8 @@ pub async fn read_message(mut bridge: Bridge, query: ReadMessage) -> Result<Mess
     })
 }
 
-async fn fetch_body(bridge: &mut Bridge, uid: NonZeroU32) -> Result<Vec<u8>, BridgeError> {
+/// Fetches at most one byte more than `MAX_MESSAGE_BYTES`.
+pub async fn fetch_body(bridge: &mut Bridge, uid: NonZeroU32) -> Result<Vec<u8>, BridgeError> {
     let items = vec![
         MessageDataItemName::Uid,
         MessageDataItemName::BodyExt {
