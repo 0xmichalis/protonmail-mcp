@@ -1,9 +1,9 @@
 # Proton Mail MCP
 
 MCP server that reads mail and saves drafts through Proton Mail Bridge. It
-cannot send, change or delete messages. Run it as a local stdio subprocess of an
-MCP client. Bridge stays on the same host and the server verifies the
-exact certificate exported from Bridge before logging in.
+cannot send mail or permanently delete it, and changes only drafts. Run it as a
+local stdio subprocess of an MCP client. Bridge stays on the same host and the
+server verifies the exact certificate exported from Bridge before logging in.
 
 This project is not affiliated with or endorsed by Proton AG.
 
@@ -54,7 +54,8 @@ data. An MCP client can include it in the conversation it sends to its model.
 | `protonmail_list_folders` | Up to 128 selectable mailbox names. Pass names verbatim to the other tools. |
 | `protonmail_search_messages` | Metadata for one mailbox, newest arrival first. Filter by `from`, `subject`, `since`, or `before`. Defaults to `INBOX` and 15 rows. |
 | `protonmail_read_message` | Bounded decoded text for one message. Pass the search result's `mailbox`, `uid_validity`, and message `uid`. |
-| `protonmail_create_draft` | Saves a new plain-text draft from `to`, optional `cc`, `subject`, and `body`. Returns its `mailbox`, `uid_validity`, and `uid`. |
+| `protonmail_create_draft` | Saves a new draft from `to`, optional `cc`, `subject`, and `body`. Returns its `mailbox`, `uid_validity`, and `uid`. |
+| `protonmail_update_draft` | Replaces the `body` of the draft with this `uid_validity` and `uid`, and optionally its `to`, `cc`, and `subject`. Returns the new `uid` and whether the previous version moved to Trash. |
 
 Search returns at most 25 rows per call, ordered by IMAP arrival time. `from`
 and `subject` match the decoded sender and subject, ignoring case. Date filters
@@ -79,11 +80,25 @@ after four seconds, and at most two Bridge sessions run concurrently.
 
 `protonmail_create_draft` appends to `Drafts` and nowhere else. Review and send
 the draft in Proton Mail. It takes up to 25 plain ASCII addresses, a subject of
-up to 512 bytes and a body of up to 16 KiB. Bridge sets the sender to the
-account's default address, or to the login address in split address mode. The
-call times out after 20 seconds. An error after login can leave a saved draft,
-or a copy in `Recovered Messages`, so check both before retrying. Every call
-saves another draft. To keep an MCP client read-only, do not allow it this tool.
+up to 512 bytes and a body of up to 16 KiB. The body is text. Write a link as
+`[text](https://example.com)` or `[text](mailto:name@example.com)`. HTTPS URLs
+on their own become links too, and anything else, HTML included, stays literal.
+Link text can differ from its target, so check links before sending. Bridge sets
+the sender to the account's default address, or to the login address in split
+address mode. The call times out after 20 seconds. An error after login can
+leave a saved draft, or a copy in `Recovered Messages`, so check both before
+retrying. Every call saves another draft.
+
+`protonmail_update_draft` takes the same limits. Bridge cannot edit a draft over
+IMAP, so an update saves a new one, with a new UID, and then moves the previous
+one to `Trash`. The sender stays, as do the fields left out, but formatting and
+recipients' display names do not. Drafts over 512 KiB, replies, and drafts with
+attachments or Bcc recipients are refused. Close the draft in Proton Mail first,
+because an open editor can save the previous version again. `previous_draft` is
+`move_unconfirmed` when `Drafts` may still hold both versions. A draft edited in
+Proton Mail gets a new UID, so an update with the old one fails.
+
+To keep an MCP client read-only, do not allow it these two tools.
 
 ## Verify
 

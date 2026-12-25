@@ -327,13 +327,14 @@ async fn stdio_lists_searches_and_reads_mail_with_readonly_imap_commands() {
     .await;
     let (client, _) = bridge.connect().await;
     let tools = client.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
     for tool in tools {
         assert!(tool.output_schema.is_some());
         let annotations = tool.annotations.unwrap();
-        let read_only = tool.name != "protonmail_create_draft";
+        let read_only = !tool.name.ends_with("_draft");
+        let destructive = tool.name == "protonmail_update_draft";
         assert_eq!(annotations.read_only_hint, Some(read_only));
-        assert_eq!(annotations.destructive_hint, Some(false));
+        assert_eq!(annotations.destructive_hint, Some(destructive));
     }
 
     let folders = structured(call(&client, "protonmail_list_folders", json!({})).await);
@@ -532,16 +533,22 @@ async fn stale_outgrown_missing_and_read_write_mailboxes_fail_before_any_fetch()
     client.cancel().await.unwrap();
 }
 
-fn append(status: &'static str) -> Exchange {
-    let literal = "To: <a@example.test>, <b@example.test>\r\nCc: <c@example.test>\r\nSubject: Weekly notes\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=\"utf-8\"\r\nContent-Transfer-Encoding: 7bit\r\n\r\nHi,\r\n\r\nSee you.";
+fn append(headers: &str, html: &str, status: &'static str) -> Exchange {
+    let literal = format!(
+        "{headers}MIME-Version: 1.0\r\nContent-Type: text/html; charset=\"utf-8\"\r\nContent-Transfer-Encoding: 7bit\r\n\r\n{html}"
+    );
     Exchange {
-        literal: literal.to_owned(),
-        ..exchange(format!("APPEND Drafts {{{}}}", literal.len()), "", status)
+        command: format!("APPEND Drafts {{{}}}", literal.len()),
+        literal,
+        ..exchange("", "", status)
     }
 }
 
 #[tokio::test]
 async fn draft_is_appended_to_drafts_and_failures_warn_against_a_blind_retry() {
+    let headers = "To: <a@example.test>, <b@example.test>\r\nCc: <c@example.test>\r\nSubject: Weekly notes\r\n";
+    let html = "<div>Hi,<br><br>See <a href=\"https://example.test\">the notes</a>.</div>";
+    let append = |status| append(headers, html, status);
     let saved = Exchange {
         // Longer than a read may take, because Bridge calls Proton's API here.
         delay: Duration::from_millis(4500),
@@ -558,7 +565,7 @@ async fn draft_is_appended_to_drafts_and_failures_warn_against_a_blind_retry() {
         "to": ["a@example.test", "b@example.test"],
         "cc": ["c@example.test"],
         "subject": "Weekly notes",
-        "body": "Hi,\n\nSee you.",
+        "body": "Hi,\n\nSee [the notes](https://example.test).",
     });
     // A refused draft must not reach Bridge, which expects exactly three sessions.
     let mut injected = draft.clone();
@@ -574,6 +581,78 @@ async fn draft_is_appended_to_drafts_and_failures_warn_against_a_blind_retry() {
         let failed = format!("{failed:?}");
         assert!(failed.contains("Check Drafts and Recovered Messages before retrying"));
         assert!(!failed.contains("sentinel"));
+    }
+    bridge.task.await.unwrap();
+    client.cancel().await.unwrap();
+}
+
+fn open_drafts(command: &str, access: &str) -> Exchange {
+    exchange(
+        format!("{command} Drafts"),
+        "* 1 EXISTS\r\n* OK [UIDVALIDITY 9] valid\r\n* OK [UIDNEXT 42] next\r\n",
+        if access == "READ-ONLY" {
+            "OK [READ-ONLY] opened"
+        } else {
+            "OK [READ-WRITE] opened"
+        },
+    )
+}
+
+#[tokio::test]
+async fn update_saves_the_new_version_before_it_trashes_the_previous_one() {
+    let current = "From: <me@example.test>\r\nTo: <a@example.test>\r\nSubject: Notes\r\nReferences: <x@protonmail.internalid>\r\nContent-Type: text/plain\r\n\r\nold";
+    let open = || {
+        let fetched = body_row(41, current);
+        vec![
+            open_drafts("EXAMINE", "READ-ONLY"),
+            exchange(format!("UID FETCH 41 {BODY_FIELDS}"), fetched, "OK fetched"),
+        ]
+    };
+    let headers = "From: <me@example.test>\r\nTo: <a@example.test>\r\nSubject: Notes\r\n";
+    let append = |status| append(headers, "<div>new</div>", status);
+    let replace = |moved: &str, status| {
+        let mut commands = open();
+        commands.push(append("OK [APPENDUID 9 42] APPEND"));
+        commands.push(open_drafts("SELECT", "READ-WRITE"));
+        commands.push(exchange("UID MOVE 41 Trash", moved, status));
+        Session::Commands(commands)
+    };
+    let mut unsaved = open();
+    unsaved.push(append("NO failed"));
+    let bridge = MockBridge::start(vec![
+        replace("* OK [COPYUID 5 41 7]\r\n* 1 EXPUNGE\r\n", "OK moved"),
+        // The draft was edited after the read, so its UID matches nothing.
+        replace("", "OK moved"),
+        replace("", "NO failed"),
+        // The previous version stays when the new one is not confirmed.
+        Session::Commands(unsaved),
+        // Another UIDVALIDITY, and then a UID that is gone.
+        Session::Commands(vec![open_drafts("EXAMINE", "READ-ONLY")]),
+        Session::Commands(vec![
+            open_drafts("EXAMINE", "READ-ONLY"),
+            exchange(format!("UID FETCH 40 {BODY_FIELDS}"), "", "OK fetched"),
+        ]),
+    ])
+    .await;
+    let (client, _) = bridge.connect().await;
+    let update = |validity: u32, uid: u32| {
+        let args = json!({"uid_validity": validity, "uid": uid, "body": "new"});
+        call(&client, "protonmail_update_draft", args)
+    };
+    for previous in ["moved_to_trash", "move_unconfirmed", "move_unconfirmed"] {
+        assert_eq!(
+            structured(update(9, 41).await),
+            json!({"mailbox":"Drafts","uid_validity":9,"uid":42,"previous_draft":previous})
+        );
+    }
+    for (validity, uid, reason) in [
+        (9, 41, "did not confirm the draft"),
+        (8, 41, "UIDVALIDITY changed"),
+        (9, 40, "no longer exists"),
+    ] {
+        let failed = update(validity, uid).await;
+        assert_eq!(failed.is_error, Some(true));
+        assert!(format!("{failed:?}").contains(reason), "{failed:?}");
     }
     bridge.task.await.unwrap();
     client.cancel().await.unwrap();
