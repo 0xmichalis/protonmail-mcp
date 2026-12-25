@@ -20,10 +20,10 @@ const MAX_RECIPIENTS: usize = 25;
 const MAX_ADDRESS_BYTES: usize = 254;
 const MAX_SUBJECT_BYTES: usize = 512;
 const MAX_BODY_BYTES: usize = 16 * 1024;
-// A client may escape text as JSON `\uXXXX`, which triples a two-byte character.
-// The last term covers address quoting and the request around the arguments.
+// A client may escape any character as JSON `\uXXXX`, six bytes for one. The last
+// term covers the request around these values.
 const _: () = assert!(
-    3 * (MAX_SUBJECT_BYTES + MAX_BODY_BYTES) + MAX_RECIPIENTS * MAX_ADDRESS_BYTES + 1024
+    6 * (MAX_SUBJECT_BYTES + MAX_BODY_BYTES + MAX_RECIPIENTS * MAX_ADDRESS_BYTES) + 1024
         <= MAX_REQUEST_BYTES
 );
 
@@ -53,9 +53,13 @@ impl DraftArgs {
                 "Recipients must be plain addresses such as name@example.com",
             ));
         }
-        if !valid_text(&self.subject, MAX_SUBJECT_BYTES) || self.subject.trim().is_empty() {
+        // `=?` starts an encoded word, which mail clients would show decoded.
+        if !valid_text(&self.subject, MAX_SUBJECT_BYTES)
+            || self.subject.trim().is_empty()
+            || self.subject.contains("=?")
+        {
             return Err(BridgeError::InvalidInput(
-                "subject must be 1–512 bytes of text on one line",
+                "subject must be 1–512 bytes of text on one line without \"=?\"",
             ));
         }
         let body = self.body.replace("\r\n", "\n");
@@ -208,7 +212,13 @@ mod tests {
             "s",
             "b"
         )));
-        for subject in ["", " ", "a\r\nBcc: x@example.test", "a\nb"] {
+        for subject in [
+            "",
+            " ",
+            "a\r\nBcc: x@example.test",
+            "a\nb",
+            "=?UTF-8?Q?Hello_world?=",
+        ] {
             assert!(refused(args(&[], &[], subject, "b")), "{subject:?}");
         }
         assert!(refused(args(

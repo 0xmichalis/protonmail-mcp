@@ -18,7 +18,7 @@ use crate::config::{BridgeEndpoint, Credentials};
 use crate::server::MailServer;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
-const MAX_REQUEST_BYTES: usize = 64 * 1024;
+const MAX_REQUEST_BYTES: usize = 144 * 1024;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
