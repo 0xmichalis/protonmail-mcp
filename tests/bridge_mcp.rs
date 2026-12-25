@@ -56,6 +56,8 @@ enum Session {
 
 struct Exchange {
     command: String,
+    /// Data the client sends once the server asks for it.
+    literal: String,
     delay: Duration,
     untagged: String,
     status: &'static str,
@@ -68,6 +70,7 @@ fn exchange(
 ) -> Exchange {
     Exchange {
         command: command.into(),
+        literal: String::new(),
         delay: Duration::ZERO,
         untagged: untagged.into(),
         status,
@@ -225,6 +228,13 @@ async fn serve_connection(stream: TcpStream, acceptor: &TlsAcceptor, session: Se
 
     for exchange in exchanges {
         let tag = expect_command(&mut tls, &exchange.command).await;
+        if !exchange.literal.is_empty() {
+            write(&mut tls, "+ ready\r\n").await;
+            let mut sent = vec![0; exchange.literal.len() + 2];
+            tls.read_exact(&mut sent).await.unwrap();
+            let sent = String::from_utf8(sent).unwrap();
+            assert_eq!(sent, format!("{}\r\n", exchange.literal));
+        }
         sleep(exchange.delay).await;
         let reply = format!("{}{tag} {}\r\n", exchange.untagged, exchange.status);
         write(&mut tls, &reply).await;
@@ -317,11 +327,12 @@ async fn stdio_lists_searches_and_reads_mail_with_readonly_imap_commands() {
     .await;
     let (client, _) = bridge.connect().await;
     let tools = client.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 3);
+    assert_eq!(tools.len(), 4);
     for tool in tools {
         assert!(tool.output_schema.is_some());
         let annotations = tool.annotations.unwrap();
-        assert_eq!(annotations.read_only_hint, Some(true));
+        let read_only = tool.name != "protonmail_create_draft";
+        assert_eq!(annotations.read_only_hint, Some(read_only));
         assert_eq!(annotations.destructive_hint, Some(false));
     }
 
@@ -517,6 +528,53 @@ async fn stale_outgrown_missing_and_read_write_mailboxes_fail_before_any_fetch()
     .await;
     assert_eq!(missing.is_error, Some(true));
     assert!(format!("{missing:?}").contains("could not open this mailbox"));
+    bridge.task.await.unwrap();
+    client.cancel().await.unwrap();
+}
+
+fn append(status: &'static str) -> Exchange {
+    let literal = "To: <a@example.test>, <b@example.test>\r\nCc: <c@example.test>\r\nSubject: Weekly notes\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=\"utf-8\"\r\nContent-Transfer-Encoding: 7bit\r\n\r\nHi,\r\n\r\nSee you.";
+    Exchange {
+        literal: literal.to_owned(),
+        ..exchange(format!("APPEND Drafts {{{}}}", literal.len()), "", status)
+    }
+}
+
+#[tokio::test]
+async fn draft_is_appended_to_drafts_and_failures_warn_against_a_blind_retry() {
+    let saved = Exchange {
+        // Longer than a read may take, because Bridge calls Proton's API here.
+        delay: Duration::from_millis(4500),
+        ..append("OK [APPENDUID 9 41] APPEND")
+    };
+    let bridge = MockBridge::start(vec![
+        Session::Commands(vec![saved]),
+        Session::Commands(vec![append("NO sentinel-server-detail")]),
+        Session::Commands(vec![append("OK no UID")]),
+    ])
+    .await;
+    let (client, _) = bridge.connect().await;
+    let draft = json!({
+        "to": ["a@example.test", "b@example.test"],
+        "cc": ["c@example.test"],
+        "subject": "Weekly notes",
+        "body": "Hi,\n\nSee you.",
+    });
+    // A refused draft must not reach Bridge, which expects exactly three sessions.
+    let mut injected = draft.clone();
+    injected["subject"] = json!("Notes\r\nBcc: x@example.test");
+    let refused = call(&client, "protonmail_create_draft", injected).await;
+    assert_eq!(refused.is_error, Some(true));
+
+    let saved = structured(call(&client, "protonmail_create_draft", draft.clone()).await);
+    assert_eq!(saved, json!({"mailbox":"Drafts","uid_validity":9,"uid":41}));
+    for _ in 0..2 {
+        let failed = call(&client, "protonmail_create_draft", draft.clone()).await;
+        assert_eq!(failed.is_error, Some(true));
+        let failed = format!("{failed:?}");
+        assert!(failed.contains("Check Drafts and Recovered Messages before retrying"));
+        assert!(!failed.contains("sentinel"));
+    }
     bridge.task.await.unwrap();
     client.cancel().await.unwrap();
 }

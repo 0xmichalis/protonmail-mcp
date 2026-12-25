@@ -1,15 +1,16 @@
 [package]
 name = "protonmail-mcp"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.100"
 license-file = "LICENSE"
-description = "Read-only MCP server for Proton Mail Bridge"
+description = "MCP server that reads mail and saves drafts through Proton Mail Bridge"
 readme = "README.md"
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 imap-next = { version = "0.3.4", features = ["expose_stream", "starttls"] }
+mail-builder = { version = "2.0.2", default-features = false }
 mail-parser = { version = "1.0", features = ["full_encoding"] }
 rmcp = { version = "3.9.0", features = ["schemars", "transport-io"] }
 schemars = "1"
