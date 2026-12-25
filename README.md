@@ -1,7 +1,8 @@
 # Proton Mail MCP
 
-Read-only MCP server for Proton Mail Bridge. Run it as a local stdio subprocess
-of an MCP client. Bridge stays on the same host and the server verifies the
+MCP server that reads mail and saves drafts through Proton Mail Bridge. It
+cannot send, change or delete messages. Run it as a local stdio subprocess of an
+MCP client. Bridge stays on the same host and the server verifies the
 exact certificate exported from Bridge before logging in.
 
 This project is not affiliated with or endorsed by Proton AG.
@@ -53,6 +54,7 @@ data. An MCP client can include it in the conversation it sends to its model.
 | `protonmail_list_folders` | Up to 128 selectable mailbox names. Pass names verbatim to the other tools. |
 | `protonmail_search_messages` | Metadata for one mailbox, newest arrival first. Filter by `from`, `subject`, `since`, or `before`. Defaults to `INBOX` and 15 rows. |
 | `protonmail_read_message` | Bounded decoded text for one message. Pass the search result's `mailbox`, `uid_validity`, and message `uid`. |
+| `protonmail_create_draft` | Saves a new plain-text draft from `to`, optional `cc`, `subject`, and `body`. Returns its `mailbox`, `uid_validity`, and `uid`. |
 
 Search returns at most 25 rows per call, ordered by IMAP arrival time. `from`
 and `subject` match the decoded sender and subject, ignoring case. Date filters
@@ -72,8 +74,16 @@ before any message fetch. A read fetches the first 512 KiB of a message and
 returns up to 16 KiB of its text. `body_status` is `truncated` when the text was
 cut, `message_too_large` when the text lies beyond the fetched part, and
 `no_text` when the message has none. The server returns JSON objects with
-schemas and labels message bodies as untrusted data. Requests time out after
-four seconds and at most two Bridge sessions run concurrently.
+schemas and labels message bodies as untrusted data. These requests time out
+after four seconds, and at most two Bridge sessions run concurrently.
+
+`protonmail_create_draft` appends to `Drafts` and nowhere else. Review and send
+the draft in Proton Mail. It takes up to 25 plain ASCII addresses, a subject of
+up to 512 bytes and a body of up to 16 KiB. Bridge sets the sender to the
+account's default address, or to the login address in split address mode. The
+call times out after 20 seconds. An error after login can leave a saved draft,
+or a copy in `Recovered Messages`, so check both before retrying. Every call
+saves another draft. To keep an MCP client read-only, do not allow it this tool.
 
 ## Verify
 

@@ -37,6 +37,12 @@ pub enum BridgeError {
     StaleUidValidity,
     #[error("The requested message no longer exists in this mailbox")]
     MessageMissing,
+    #[error("Bridge request timed out")]
+    TimedOut,
+    #[error(
+        "Bridge did not confirm the draft, which may still have been saved. Check Drafts and Recovered Messages before retrying"
+    )]
+    DraftUnconfirmed,
     #[error("{0}")]
     InvalidInput(&'static str),
 }

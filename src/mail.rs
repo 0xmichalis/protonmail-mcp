@@ -203,7 +203,7 @@ impl fmt::Display for Cursor {
     }
 }
 
-fn valid_text(value: &str, max_bytes: usize) -> bool {
+pub fn valid_text(value: &str, max_bytes: usize) -> bool {
     !value.is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
 }
 
