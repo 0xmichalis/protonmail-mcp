@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   release:
-    uses: 0xmichalis/repo-tooling/.github/workflows/rust-binary-release.yml@205f3650d4ec8169a193a2b7278c02048cea6f9e
+    uses: 0xmichalis/repo-tooling/.github/workflows/rust-binary-release.yml@700f7edbc589d08c45145deee78f13739cc7d3e7
     permissions:
       contents: write
     with:

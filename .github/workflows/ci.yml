@@ -11,4 +11,4 @@ permissions:
 
 jobs:
   checks:
-    uses: 0xmichalis/repo-tooling/.github/workflows/rust-ci.yml@d4f4c5b6fac20dbb0bb4cf85f5280d6948c4a3c8 # v1.1.0
+    uses: 0xmichalis/repo-tooling/.github/workflows/rust-ci.yml@700f7edbc589d08c45145deee78f13739cc7d3e7 # v1.2.0
