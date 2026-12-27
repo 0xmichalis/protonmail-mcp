@@ -1,22 +1,20 @@
 version: 2
+
+multi-ecosystem-groups:
+  dependencies:
+    schedule:
+      interval: weekly
+      day: saturday
+
 updates:
   - package-ecosystem: github-actions
     directory: /
-    schedule:
-      interval: weekly
-      day: saturday
-    groups:
-      actions:
-        patterns: ["*"]
+    patterns: ["*"]
+    multi-ecosystem-group: dependencies
 
   - package-ecosystem: cargo
     directory: /
-    schedule:
-      interval: weekly
-      day: saturday
     cooldown:
       default-days: 7
-    groups:
-      cargo-compatible:
-        patterns: ["*"]
-        update-types: [minor, patch]
+    patterns: ["*"]
+    multi-ecosystem-group: dependencies
