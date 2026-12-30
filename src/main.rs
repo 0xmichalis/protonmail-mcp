@@ -1,3 +1,4 @@
+mod attachments;
 mod bridge;
 mod config;
 mod draft;
@@ -48,7 +49,11 @@ async fn run() -> Result<(), String> {
         _ => return Err("Usage: protonmail-mcp [--check]".to_owned()),
     }
 
-    let server = MailServer::new(BridgeEndpoint::from_env()?, Credentials::from_env()?);
+    let server = MailServer::new(
+        BridgeEndpoint::from_env()?,
+        Credentials::from_env()?,
+        attachments::Uploads::from_env()?,
+    );
     let (read, write) = stdio();
     let transport =
         AsyncRwTransport::new_server(read, write).with_max_line_length(MAX_REQUEST_BYTES);

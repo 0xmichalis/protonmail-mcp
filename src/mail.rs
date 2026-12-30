@@ -16,6 +16,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
+use crate::attachments::MAX_WIRE_BYTES;
 use crate::bridge::{Bridge, BridgeError, MAX_COMMAND_EVENTS, Reply};
 use crate::utf7;
 
@@ -238,7 +239,7 @@ fn day_start(value: &str) -> Result<i64, BridgeError> {
 
 pub struct MailboxState {
     pub validity: NonZeroU32,
-    next_uid: NonZeroU32,
+    pub next_uid: NonZeroU32,
     exists: u32,
 }
 
@@ -704,14 +705,31 @@ pub async fn read_message(mut bridge: Bridge, query: ReadMessage) -> Result<Mess
 
 /// Fetches at most one byte more than `MAX_MESSAGE_BYTES`.
 pub async fn fetch_body(bridge: &mut Bridge, uid: NonZeroU32) -> Result<Vec<u8>, BridgeError> {
-    let items = vec![
-        MessageDataItemName::Uid,
-        MessageDataItemName::BodyExt {
-            section: None,
-            partial: Some((0, NonZeroU32::new(MAX_MESSAGE_BYTES + 1).unwrap())),
-            peek: true,
-        },
-    ];
+    fetch_message(bridge, uid, false).await
+}
+
+/// One PEEK per draft. Gluon loads the entire literal even for a partial read.
+pub async fn fetch_draft(bridge: &mut Bridge, uid: NonZeroU32) -> Result<Vec<u8>, BridgeError> {
+    fetch_message(bridge, uid, true).await
+}
+
+async fn fetch_message(
+    bridge: &mut Bridge,
+    uid: NonZeroU32,
+    complete: bool,
+) -> Result<Vec<u8>, BridgeError> {
+    let mut items = vec![MessageDataItemName::Uid];
+    let limit = if complete {
+        items.push(MessageDataItemName::Rfc822Size);
+        MAX_WIRE_BYTES
+    } else {
+        MAX_MESSAGE_BYTES
+    };
+    items.push(MessageDataItemName::BodyExt {
+        section: None,
+        partial: Some((0, NonZeroU32::new(limit + 1).unwrap())),
+        peek: true,
+    });
     let command = CommandBody::fetch(uid, items, true).expect("nonzero message UID");
     let mut body = None;
     bridge
@@ -719,9 +737,11 @@ pub async fn fetch_body(bridge: &mut Bridge, uid: NonZeroU32) -> Result<Vec<u8>,
             if let Reply::Data(Data::Fetch { items, .. }) = reply {
                 let mut response_uid = None;
                 let mut response_body = None;
+                let mut size = None;
                 for item in items.into_inner() {
                     match item {
                         MessageDataItem::Uid(value) => response_uid = Some(value),
+                        MessageDataItem::Rfc822Size(value) => size = Some(value),
                         MessageDataItem::BodyExt {
                             section: None,
                             origin: Some(0),
@@ -733,6 +753,14 @@ pub async fn fetch_body(bridge: &mut Bridge, uid: NonZeroU32) -> Result<Vec<u8>,
                 if let Some(raw) = response_body {
                     if response_uid != Some(uid) || body.is_some() {
                         return Err(BridgeError::Protocol);
+                    }
+                    if complete {
+                        if size.is_some_and(|size| size > limit) {
+                            return Err(BridgeError::InvalidInput("Draft exceeds 25 MB"));
+                        }
+                        if size != Some(raw.as_ref().len() as u32) {
+                            return Err(BridgeError::Protocol);
+                        }
                     }
                     body = Some(raw.into_owned());
                 }

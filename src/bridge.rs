@@ -7,6 +7,7 @@ use thiserror::Error;
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::pki_types::ServerName;
 
+use crate::attachments::MAX_WIRE_BYTES;
 use crate::config::{BridgeEndpoint, Credentials};
 
 const MAX_RESPONSE_BYTES: u32 = 600 * 1024;
@@ -43,6 +44,14 @@ pub enum BridgeError {
         "Bridge did not confirm the draft, which may still have been saved. Check Drafts and Recovered Messages before retrying"
     )]
     DraftUnconfirmed,
+    #[error(
+        "Bridge reported Drafts UID {uid} (UIDVALIDITY {validity}), but {reason}. No previous draft was moved. Review Drafts in Proton Mail. Do not retry the upload"
+    )]
+    Verification {
+        uid: u32,
+        validity: u32,
+        reason: &'static str,
+    },
     #[error("{0}")]
     InvalidInput(&'static str),
 }
@@ -59,13 +68,13 @@ pub struct Bridge {
 }
 
 impl Bridge {
-    async fn connect(endpoint: &BridgeEndpoint) -> Result<Self, BridgeError> {
+    async fn connect(endpoint: &BridgeEndpoint, attachments: bool) -> Result<Self, BridgeError> {
         let tcp = TcpStream::connect(endpoint.address)
             .await
             .map_err(|_| BridgeError::Connect)?;
         // Nagle's algorithm delays these small command writes by about 40 ms each.
         tcp.set_nodelay(true).map_err(|_| BridgeError::Connect)?;
-        let mut initial = Self::new(Stream::insecure(tcp), false);
+        let mut initial = Self::new(Stream::insecure(tcp), false, MAX_RESPONSE_BYTES);
         match initial.stream.next(&mut initial.client).await {
             Ok(Event::GreetingReceived { greeting }) if greeting.kind == GreetingKind::Ok => {}
             _ => return Err(BridgeError::StartTls),
@@ -77,19 +86,27 @@ impl Bridge {
 
         let tcp: TcpStream = initial.stream.into();
         let name = ServerName::IpAddress((*endpoint.address.ip()).into());
-        let tls = endpoint
+        let mut tls = endpoint
             .tls
             .connect(name, tcp)
             .await
             .map_err(|_| BridgeError::Tls)?;
-        Ok(Self::new(Stream::tls(tls.into()), true))
+        let mut limit = MAX_RESPONSE_BYTES;
+        if attachments {
+            // imap-next queues the entire literal before draining rustls.
+            // Allow one draft plus IMAP framing in either direction.
+            limit += MAX_WIRE_BYTES;
+            tls.get_mut().1.set_buffer_limit(Some(limit as usize));
+        }
+        Ok(Self::new(Stream::tls(tls.into()), true, limit))
     }
 
     pub async fn login(
         endpoint: &BridgeEndpoint,
         credentials: &Credentials,
+        attachments: bool,
     ) -> Result<Self, BridgeError> {
-        let mut bridge = Self::connect(endpoint).await?;
+        let mut bridge = Self::connect(endpoint, attachments).await?;
         let command =
             CommandBody::login(credentials.username.clone(), credentials.password.clone())
                 .map_err(|_| BridgeError::Login)?;
@@ -100,10 +117,10 @@ impl Bridge {
         Ok(bridge)
     }
 
-    fn new(stream: Stream, discard_greeting: bool) -> Self {
+    fn new(stream: Stream, discard_greeting: bool, max_response_size: u32) -> Self {
         let mut options = Options::default();
         options.discard_greeting = discard_greeting;
-        options.max_response_size = MAX_RESPONSE_BYTES;
+        options.max_response_size = max_response_size;
         Self {
             stream,
             client: Client::new(options),
@@ -136,7 +153,10 @@ impl Bridge {
                 Event::StatusReceived {
                     status: Status::Untagged(body),
                 } => {
-                    if let Some(code) = body.code {
+                    // Only the tagged OK can identify our newly appended draft.
+                    if let Some(code) = body.code
+                        && !matches!(code, Code::AppendUid { .. })
+                    {
                         on_reply(Reply::Code(code))?;
                     }
                 }
@@ -160,7 +180,7 @@ impl Bridge {
 }
 
 pub async fn check(endpoint: &BridgeEndpoint) -> Result<(), BridgeError> {
-    Bridge::connect(endpoint)
+    Bridge::connect(endpoint, false)
         .await?
         .command(CommandBody::Capability, MAX_COMMAND_EVENTS, |_| Ok(()))
         .await

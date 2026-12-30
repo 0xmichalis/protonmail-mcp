@@ -1,6 +1,7 @@
 use std::num::NonZeroU32;
 
 use imap_next::imap_types::command::CommandBody;
+use imap_next::imap_types::extensions::uidplus::UidElement;
 use imap_next::imap_types::mailbox::Mailbox;
 use imap_next::imap_types::response::Code;
 use mail_builder::headers::Header;
@@ -12,6 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::MAX_REQUEST_BYTES;
+use crate::attachments::{Files, MAX_NAMES_BYTES};
 use crate::bridge::{Bridge, BridgeError, MAX_COMMAND_EVENTS, Reply};
 use crate::mail::{self, MAX_MESSAGE_BYTES, valid_text};
 use crate::markup;
@@ -29,7 +31,8 @@ const BRIDGE_ID_DOMAIN: &str = "@protonmail.internalid";
 // A client may escape any character as JSON `\uXXXX`, six bytes for one. The last
 // term covers the request around these values.
 const _: () = assert!(
-    6 * (MAX_SUBJECT_BYTES + MAX_BODY_BYTES + MAX_RECIPIENTS * MAX_ADDRESS_BYTES) + 1024
+    6 * (MAX_SUBJECT_BYTES + MAX_BODY_BYTES + MAX_RECIPIENTS * MAX_ADDRESS_BYTES + MAX_NAMES_BYTES)
+        + 1024
         <= MAX_REQUEST_BYTES
 );
 
@@ -43,6 +46,9 @@ pub struct DraftArgs {
     subject: String,
     /// Body of 1 byte to 16 KiB: plain text, with [text](https://…) or [text](mailto:…) for links.
     body: String,
+    /// Up to 8 explicitly requested filenames in PROTONMAIL_ATTACHMENT_DIR, 16 MiB total.
+    #[serde(default)]
+    pub attachments: Vec<String>,
 }
 
 impl DraftArgs {
@@ -134,13 +140,29 @@ pub struct SavedDraft {
     uid: NonZeroU32,
 }
 
-pub async fn save(mut bridge: Bridge, message: Vec<u8>) -> Result<SavedDraft, BridgeError> {
-    append(&mut bridge, message).await
+pub async fn save(
+    mut bridge: Bridge,
+    message: Vec<u8>,
+    mut files: Files,
+) -> Result<SavedDraft, BridgeError> {
+    append(&mut bridge, message, &mut files, None).await
 }
 
-async fn append(bridge: &mut Bridge, message: Vec<u8>) -> Result<SavedDraft, BridgeError> {
+async fn append(
+    bridge: &mut Bridge,
+    message: Vec<u8>,
+    files: &mut Files,
+    previous: Option<mail::MailboxState>,
+) -> Result<SavedDraft, BridgeError> {
+    let (message, expected) = if files.is_empty() {
+        (message, None)
+    } else {
+        let (raw, expected) = files.attach(&message)?;
+        drop(message);
+        (raw, Some(expected))
+    };
     let command = CommandBody::append(DRAFTS, vec![], None, message)
-        .expect("fixed mailbox and a message without NUL");
+        .map_err(|_| BridgeError::InvalidInput("Invalid draft data"))?;
     let mut saved = None;
     // Bridge can also reject the command after Proton created the draft, so no
     // failure from here on proves that nothing was saved.
@@ -157,7 +179,34 @@ async fn append(bridge: &mut Bridge, message: Vec<u8>) -> Result<SavedDraft, Bri
         })
         .await
         .map_err(|_| BridgeError::DraftUnconfirmed)?;
-    saved.ok_or(BridgeError::DraftUnconfirmed)
+    let saved = saved.ok_or(BridgeError::DraftUnconfirmed)?;
+    if previous
+        .is_some_and(|state| saved.uid_validity != state.validity || saved.uid < state.next_uid)
+    {
+        return Err(BridgeError::DraftUnconfirmed);
+    }
+    if let Some(expected) = expected {
+        // A tagged APPENDUID alone does not establish that Bridge preserved
+        // the original or uploaded every file.
+        let failed = |reason| BridgeError::Verification {
+            uid: saved.uid.get(),
+            validity: saved.uid_validity.get(),
+            reason,
+        };
+        let unreadable = failed("the saved draft could not be verified");
+        let mailbox = Mailbox::try_from(DRAFTS).expect("fixed mailbox");
+        let state = mail::examine(bridge, mailbox)
+            .await
+            .map_err(|_| unreadable)?;
+        if state.validity != saved.uid_validity || saved.uid >= state.next_uid {
+            return Err(unreadable);
+        }
+        let stored = mail::fetch_draft(bridge, saved.uid)
+            .await
+            .map_err(|_| unreadable)?;
+        expected.verify(&stored).map_err(failed)?;
+    }
+    Ok(saved)
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -172,8 +221,31 @@ pub struct UpdateArgs {
     cc: Option<Vec<String>>,
     /// New subject line. Leave out to keep it.
     subject: Option<String>,
-    /// Complete new body, in the form protonmail_create_draft takes.
-    body: String,
+    /// Complete replacement body. Omit when attaching files.
+    body: Option<String>,
+    /// Add up to 8 explicitly requested filenames in PROTONMAIL_ATTACHMENT_DIR, 16 MiB total.
+    /// Pass only attachments and the UID pair to preserve the original message.
+    #[serde(default)]
+    pub attachments: Vec<String>,
+}
+
+impl UpdateArgs {
+    pub fn validate(&self) -> Result<(), BridgeError> {
+        if self.attachments.is_empty() {
+            if self.body.is_none() {
+                return Err(BridgeError::InvalidInput("Provide a body or attachments"));
+            }
+        } else if self.body.is_some()
+            || self.to.is_some()
+            || self.cc.is_some()
+            || self.subject.is_some()
+        {
+            return Err(BridgeError::InvalidInput(
+                "To add attachments, omit body, subject, to and cc",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// The draft that replaced the previous one, under a new UID.
@@ -194,16 +266,28 @@ enum PreviousDraft {
 
 /// Replaces a draft. Bridge cannot edit one over IMAP, so this saves the new
 /// version first and only then moves the previous one to Trash.
-pub async fn update(mut bridge: Bridge, args: UpdateArgs) -> Result<UpdatedDraft, BridgeError> {
+pub async fn update(
+    mut bridge: Bridge,
+    args: UpdateArgs,
+    mut files: Files,
+) -> Result<UpdatedDraft, BridgeError> {
     let (validity, uid) = (args.uid_validity, args.uid);
     let mailbox = Mailbox::try_from(DRAFTS).expect("fixed mailbox");
-    if mail::examine(&mut bridge, mailbox).await?.validity != validity {
+    let state = mail::examine(&mut bridge, mailbox).await?;
+    if state.validity != validity {
         return Err(BridgeError::StaleUidValidity);
     }
-    let current = mail::fetch_body(&mut bridge, uid).await?;
-    let message = revise(&current, args)?;
+    if uid >= state.next_uid {
+        return Err(BridgeError::MessageMissing);
+    }
+    let message = if files.is_empty() {
+        let current = mail::fetch_body(&mut bridge, uid).await?;
+        revise(&current, args)?
+    } else {
+        mail::fetch_draft(&mut bridge, uid).await?
+    };
 
-    let draft = append(&mut bridge, message).await?;
+    let draft = append(&mut bridge, message, &mut files, Some(state)).await?;
     let previous_draft = match move_to_trash(&mut bridge, validity, uid).await {
         Ok(true) => PreviousDraft::MovedToTrash,
         Ok(false) | Err(_) => PreviousDraft::MoveUnconfirmed,
@@ -249,7 +333,10 @@ fn revise(current: &[u8], args: UpdateArgs) -> Result<Vec<u8>, BridgeError> {
         subject: args
             .subject
             .unwrap_or_else(|| parsed.subject().unwrap_or_default().to_owned()),
-        body: args.body,
+        body: args
+            .body
+            .ok_or(BridgeError::InvalidInput("Provide a body"))?,
+        attachments: Vec::new(),
     }
     .compose(sender)
 }
@@ -263,15 +350,19 @@ async fn move_to_trash(
 ) -> Result<bool, BridgeError> {
     let select = CommandBody::select(DRAFTS).expect("fixed mailbox");
     let mut selected = None;
+    let mut writable = false;
     bridge
         .command(select, MAX_COMMAND_EVENTS, |reply| {
-            if let Reply::Code(Code::UidValidity(value)) = reply {
-                selected = Some(value);
+            match reply {
+                Reply::Code(Code::UidValidity(value)) => selected = Some(value),
+                Reply::Code(Code::ReadWrite) => writable = true,
+                Reply::Code(Code::ReadOnly) => return Err(BridgeError::Rejected),
+                _ => {}
             }
             Ok(())
         })
         .await?;
-    if selected != Some(validity) {
+    if !writable || selected != Some(validity) {
         return Err(BridgeError::StaleUidValidity);
     }
 
@@ -284,7 +375,13 @@ async fn move_to_trash(
     bridge
         .command(command, MAX_COMMAND_EVENTS, |reply| {
             // Bridge accepts a move that matches no message but reports no UIDs.
-            moved |= matches!(reply, Reply::Code(Code::CopyUid { .. }));
+            if let Reply::Code(Code::CopyUid { source, .. }) = reply {
+                moved = match source.0.as_ref() {
+                    [UidElement::Single(value)] => *value == uid,
+                    [UidElement::Range(start, end)] => *start == uid && *end == uid,
+                    _ => false,
+                };
+            }
             Ok(())
         })
         .await?;
@@ -302,6 +399,7 @@ mod tests {
             cc: Some(owned(cc)),
             subject: subject.to_owned(),
             body: body.to_owned(),
+            attachments: Vec::new(),
         }
     }
 
@@ -421,7 +519,8 @@ mod tests {
             to: None,
             cc: None,
             subject: None,
-            body: body.to_owned(),
+            body: Some(body.to_owned()),
+            attachments: Vec::new(),
         }
     }
 
