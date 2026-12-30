@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,10 +58,17 @@ enum Session {
 struct Exchange {
     command: String,
     /// Data the client sends once the server asks for it.
-    literal: String,
+    literal: Literal,
     delay: Duration,
     untagged: String,
     status: &'static str,
+}
+
+enum Literal {
+    None,
+    Exact(String),
+    Capture(fn(&str)),
+    ReadBack(fn(String) -> String),
 }
 
 fn exchange(
@@ -70,7 +78,7 @@ fn exchange(
 ) -> Exchange {
     Exchange {
         command: command.into(),
-        literal: String::new(),
+        literal: Literal::None,
         delay: Duration::ZERO,
         untagged: untagged.into(),
         status,
@@ -164,7 +172,18 @@ impl MockBridge {
     }
 
     async fn connect(&self) -> (RunningService<RoleClient, ()>, ChildStderr) {
+        self.connect_with_files(None).await
+    }
+
+    async fn connect_with_files(
+        &self,
+        directory: Option<&Path>,
+    ) -> (RunningService<RoleClient, ()>, ChildStderr) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_protonmail-mcp"));
+        command.env_remove("PROTONMAIL_ATTACHMENT_DIR");
+        if let Some(directory) = directory {
+            command.env("PROTONMAIL_ATTACHMENT_DIR", directory);
+        }
         command
             .env("PROTONMAIL_BRIDGE_PORT", self.port.to_string())
             .env("PROTONMAIL_BRIDGE_CERT", self.cert.path())
@@ -226,14 +245,44 @@ async fn serve_connection(stream: TcpStream, acceptor: &TlsAcceptor, session: Se
     };
     write(&mut tls, &format!("{tag} OK authenticated\r\n")).await;
 
+    let mut captured = String::new();
     for exchange in exchanges {
-        let tag = expect_command(&mut tls, &exchange.command).await;
-        if !exchange.literal.is_empty() {
+        let (tag, command) = read_command(&mut tls).await;
+        if let Literal::Capture(check) = exchange.literal {
+            let count: usize = command
+                .strip_prefix("APPEND Drafts {")
+                .unwrap()
+                .strip_suffix('}')
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(count <= 25_000_000);
             write(&mut tls, "+ ready\r\n").await;
-            let mut sent = vec![0; exchange.literal.len() + 2];
+            let mut sent = vec![0; count + 2];
             tls.read_exact(&mut sent).await.unwrap();
-            let sent = String::from_utf8(sent).unwrap();
-            assert_eq!(sent, format!("{}\r\n", exchange.literal));
+            assert!(sent.ends_with(b"\r\n"));
+            sent.truncate(count);
+            captured = String::from_utf8(sent).unwrap();
+            check(&captured);
+        } else {
+            assert_eq!(command, exchange.command);
+        }
+        if let Literal::Exact(literal) = &exchange.literal {
+            write(&mut tls, "+ ready\r\n").await;
+            let mut sent = vec![0; literal.len() + 2];
+            tls.read_exact(&mut sent).await.unwrap();
+            assert_eq!(String::from_utf8(sent).unwrap(), format!("{literal}\r\n"));
+        }
+        if let Literal::ReadBack(transform) = exchange.literal {
+            let stored = transform(std::mem::take(&mut captured));
+            let size = stored.len();
+            write(
+                &mut tls,
+                &format!("* 2 FETCH (UID 42 RFC822.SIZE {size} BODY[]<0> {{{size}}}\r\n"),
+            )
+            .await;
+            write(&mut tls, &stored).await;
+            write(&mut tls, ")\r\n").await;
         }
         sleep(exchange.delay).await;
         let reply = format!("{}{tag} {}\r\n", exchange.untagged, exchange.status);
@@ -248,11 +297,16 @@ async fn write<S: AsyncWriteExt + Unpin>(stream: &mut S, data: &str) {
 }
 
 async fn expect_command<S: AsyncBufReadExt + Unpin>(stream: &mut S, expected: &str) -> String {
+    let (tag, command) = read_command(stream).await;
+    assert_eq!(command, expected);
+    tag
+}
+
+async fn read_command<S: AsyncBufReadExt + Unpin>(stream: &mut S) -> (String, String) {
     let mut line = String::new();
     stream.read_line(&mut line).await.unwrap();
     let (tag, command) = line.trim_end_matches("\r\n").split_once(' ').unwrap();
-    assert_eq!(command, expected);
-    tag.to_owned()
+    (tag.to_owned(), command.to_owned())
 }
 
 async fn expect_closed(stream: &mut BufReader<TlsStream<TcpStream>>) {
@@ -335,6 +389,13 @@ async fn stdio_lists_searches_and_reads_mail_with_readonly_imap_commands() {
         let destructive = tool.name == "protonmail_update_draft";
         assert_eq!(annotations.read_only_hint, Some(read_only));
         assert_eq!(annotations.destructive_hint, Some(destructive));
+        if !read_only {
+            let schema = &tool.input_schema;
+            assert_eq!(schema["properties"]["attachments"]["type"], "array");
+            let required = schema["required"].as_array().unwrap();
+            assert!(!required.contains(&json!("attachments")));
+            assert_eq!(required.contains(&json!("body")), !destructive);
+        }
     }
 
     let folders = structured(call(&client, "protonmail_list_folders", json!({})).await);
@@ -539,7 +600,7 @@ fn append(headers: &str, html: &str, status: &'static str) -> Exchange {
     );
     Exchange {
         command: format!("APPEND Drafts {{{}}}", literal.len()),
-        literal,
+        literal: Literal::Exact(literal),
         ..exchange("", "", status)
     }
 }
@@ -557,7 +618,10 @@ async fn draft_is_appended_to_drafts_and_failures_warn_against_a_blind_retry() {
     let bridge = MockBridge::start(vec![
         Session::Commands(vec![saved]),
         Session::Commands(vec![append("NO sentinel-server-detail")]),
-        Session::Commands(vec![append("OK no UID")]),
+        Session::Commands(vec![Exchange {
+            untagged: "* OK [APPENDUID 9 44] unrelated\r\n".to_owned(),
+            ..append("OK no UID")
+        }]),
     ])
     .await;
     let (client, _) = bridge.connect().await;
@@ -617,13 +681,20 @@ async fn update_saves_the_new_version_before_it_trashes_the_previous_one() {
         commands.push(exchange("UID MOVE 41 Trash", moved, status));
         Session::Commands(commands)
     };
+    let mut readonly = open();
+    readonly.push(append("OK [APPENDUID 9 42] APPEND"));
+    readonly.push(open_drafts("SELECT", "READ-ONLY"));
     let mut unsaved = open();
     unsaved.push(append("NO failed"));
     let bridge = MockBridge::start(vec![
         replace("* OK [COPYUID 5 41 7]\r\n* 1 EXPUNGE\r\n", "OK moved"),
+        replace("* OK [COPYUID 5 41:41 7]\r\n* 1 EXPUNGE\r\n", "OK moved"),
+        replace("* OK [COPYUID 5 41:42 7:8] unrelated\r\n", "OK moved"),
         // The draft was edited after the read, so its UID matches nothing.
         replace("", "OK moved"),
         replace("", "NO failed"),
+        replace("* OK [COPYUID 5 40 7] unrelated\r\n", "OK moved"),
+        Session::Commands(readonly),
         // The previous version stays when the new one is not confirmed.
         Session::Commands(unsaved),
         // Another UIDVALIDITY, and then a UID that is gone.
@@ -639,7 +710,15 @@ async fn update_saves_the_new_version_before_it_trashes_the_previous_one() {
         let args = json!({"uid_validity": validity, "uid": uid, "body": "new"});
         call(&client, "protonmail_update_draft", args)
     };
-    for previous in ["moved_to_trash", "move_unconfirmed", "move_unconfirmed"] {
+    for previous in [
+        "moved_to_trash",
+        "moved_to_trash",
+        "move_unconfirmed",
+        "move_unconfirmed",
+        "move_unconfirmed",
+        "move_unconfirmed",
+        "move_unconfirmed",
+    ] {
         assert_eq!(
             structured(update(9, 41).await),
             json!({"mailbox":"Drafts","uid_validity":9,"uid":42,"previous_draft":previous})
@@ -700,4 +779,261 @@ async fn wrong_certificate_is_rejected_during_starttls() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("Bridge TLS verification failed"));
     bridge.task.await.unwrap();
+}
+
+const DRAFT_FIELDS: &str = "(UID RFC822.SIZE BODY.PEEK[]<0.25000001>)";
+
+fn original_draft(raw: &str) -> Vec<Exchange> {
+    let size = raw.len();
+    vec![
+        open_drafts("EXAMINE", "READ-ONLY"),
+        exchange(
+            format!("UID FETCH 41 {DRAFT_FIELDS}"),
+            format!("* 1 FETCH (UID 41 RFC822.SIZE {size} BODY[]<0> {{{size}}}\r\n{raw})\r\n"),
+            "OK fetched",
+        ),
+    ]
+}
+
+fn upload(check: fn(&str), status: &'static str) -> Exchange {
+    Exchange {
+        literal: Literal::Capture(check),
+        ..exchange("", "", status)
+    }
+}
+
+fn read_back(transform: fn(String) -> String) -> [Exchange; 2] {
+    [
+        exchange(
+            "EXAMINE Drafts",
+            "* 2 EXISTS\r\n* OK [UIDVALIDITY 9] valid\r\n* OK [UIDNEXT 43] next\r\n",
+            "OK [READ-ONLY] examined",
+        ),
+        Exchange {
+            literal: Literal::ReadBack(transform),
+            ..exchange(format!("UID FETCH 42 {DRAFT_FIELDS}"), "", "OK fetched")
+        },
+    ]
+}
+
+#[cfg(unix)]
+fn staging() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn create_with_files_verifies_the_saved_parts_and_blocks_a_blind_retry() {
+    let dir = staging();
+    std::fs::write(dir.path().join("notes.txt"), b"a\nb\r\n").unwrap();
+    std::fs::write(dir.path().join("sample.bin"), [0, 0xff, 42]).unwrap();
+    let mut commands = vec![upload(
+        |raw| {
+            let parsed = mail_parser::MessageParser::new().parse(raw).unwrap();
+            assert_eq!(parsed.subject(), Some("Report"));
+            assert_eq!(
+                parsed.body_html(0).as_deref(),
+                Some("<div>See attached.</div>")
+            );
+            let mut files = parsed.attachments();
+            assert_eq!(files.len(), 2);
+            let notes = files.next().unwrap();
+            assert_eq!(notes.attachment_name(), Some("notes.txt"));
+            assert_eq!(notes.decoded().as_ref(), b"a\nb\r\n");
+            assert_eq!(files.next().unwrap().decoded().as_ref(), [0, 0xff, 42]);
+        },
+        "OK [APPENDUID 9 42] saved",
+    )];
+    commands.extend(read_back(|raw| format!("From: <me@example.test>\r\nX-Pm-Internal-Id: new\r\nReferences: <new@protonmail.internalid>\r\n{raw}")));
+    let bridge =
+        MockBridge::start(vec![Session::Commands(commands), Session::Commands(vec![])]).await;
+    let (client, _) = bridge.connect_with_files(Some(dir.path())).await;
+    let args = json!({"to":["a@example.test"],"subject":"Report","body":"See attached.","attachments":["notes.txt","sample.bin"]});
+    let saved = structured(call(&client, "protonmail_create_draft", args.clone()).await);
+    assert_eq!(saved, json!({"mailbox":"Drafts","uid_validity":9,"uid":42}));
+    let mut reordered = args;
+    reordered["attachments"] = json!(["sample.bin", "notes.txt"]);
+    let refused = call(&client, "protonmail_create_draft", reordered).await;
+    assert_eq!(refused.is_error, Some(true));
+    assert!(format!("{refused:?}").contains("duplicate upload"));
+    bridge.task.await.unwrap();
+    client.cancel().await.unwrap();
+}
+
+const REPLY: &str = concat!(
+    "From: Me <author@example.test>\r\nTo: Alex Smith <reader@example.test>,\r\n <second@example.test>\r\n",
+    "Cc: Team <cc@example.test>\r\nBcc: <private@example.test>\r\nSubject: Re: Report\r\n",
+    "In-Reply-To: <parent@example.test>\r\nReferences: <first@example.test>\r\n <parent@example.test>\r\n",
+    "MIME-Version: 1.0\r\nContent-Type: multipart/mixed;\r\n boundary=original\r\n\r\n",
+    "--original\r\nContent-Type: multipart/related; boundary=related\r\n\r\n",
+    "--related\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n",
+    "<div><b>Caf=C3=A9</b><img src=3D\"cid:logo\"></div>\r\n",
+    "--related\r\nContent-Type: image/png\r\nContent-ID: <logo>\r\nContent-Disposition: inline; filename=logo.png\r\n",
+    "Content-Transfer-Encoding: base64\r\n\r\niVBORw==\r\n--related--\r\n",
+    "--original\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=old.pdf\r\n",
+    "Content-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--original--\r\n",
+);
+
+#[cfg(unix)]
+#[tokio::test]
+async fn add_large_html_to_a_reply_without_rewriting_its_mime() {
+    const SIZE: usize = 13 * 1024 * 1024;
+    fn html() -> Vec<u8> {
+        let mut data = b"<!doctype html><meta charset=utf-8><p>".to_vec();
+        data.resize(SIZE - 4, b'a');
+        data.extend_from_slice(b"</p>");
+        data
+    }
+    let dir = staging();
+    std::fs::write(dir.path().join("report.html"), html()).unwrap();
+    // Existing attachments can take the original beyond the normal read cap.
+    let current = REPLY.replace("JVBERi0=", &"QUJD".repeat(150 * 1024));
+    let mut commands = original_draft(&current);
+    commands.push(upload(
+        |raw| {
+            let (headers, original) = REPLY.split_once("Content-Type:").unwrap();
+            assert!(raw.starts_with(headers));
+            let parsed = mail_parser::MessageParser::new().parse(raw).unwrap();
+            let mut children = parsed.root_part().children();
+            assert_eq!(children.len(), 2);
+            let preserved = children.next().unwrap();
+            let expected =
+                format!("Content-Type:{original}").replace("JVBERi0=", &"QUJD".repeat(150 * 1024));
+            assert!(preserved.raw() == expected.as_bytes());
+            let attached = children.next().unwrap();
+            assert_eq!(attached.attachment_name(), Some("report.html"));
+            assert!(attached.is_content_type("application", "octet-stream"));
+            assert!(attached.decoded().as_ref() == html());
+        },
+        "OK [APPENDUID 9 42] saved",
+    ));
+    commands.extend(read_back(std::convert::identity));
+    commands.push(open_drafts("SELECT", "READ-WRITE"));
+    commands.push(exchange(
+        "UID MOVE 41 Trash",
+        "* OK [COPYUID 5 41 7]\r\n* 1 EXPUNGE\r\n",
+        "OK moved",
+    ));
+    let bridge = MockBridge::start(vec![Session::Commands(commands)]).await;
+    let (client, _) = bridge.connect_with_files(Some(dir.path())).await;
+    let args = json!({"uid_validity":9,"uid":41,"attachments":["report.html"]});
+    let saved = structured(call(&client, "protonmail_update_draft", args).await);
+    assert_eq!(
+        saved,
+        json!({"mailbox":"Drafts","uid_validity":9,"uid":42,"previous_draft":"moved_to_trash"})
+    );
+    bridge.task.await.unwrap();
+    client.cancel().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn attachment_failures_leave_the_original_in_drafts() {
+    let dir = staging();
+    let mut sessions = vec![];
+    for status in [
+        "NO sentinel",
+        "OK [APPENDUID 9 41] reused",
+        "OK [APPENDUID 10 42] stale",
+    ] {
+        let mut commands = original_draft(REPLY);
+        commands.push(upload(|_| {}, status));
+        sessions.push(Session::Commands(commands));
+    }
+    let mut changed = original_draft(REPLY);
+    changed.push(upload(|_| {}, "OK [APPENDUID 9 42] saved"));
+    changed.extend(read_back(|raw| {
+        raw.replace("In-Reply-To: <parent@example.test>\r\n", "")
+    }));
+    sessions.push(Session::Commands(changed));
+    let mut missing = original_draft(REPLY);
+    missing.push(upload(|_| {}, "OK [APPENDUID 9 42] saved"));
+    let [examine, _] = read_back(std::convert::identity);
+    missing.push(examine);
+    missing.push(exchange(
+        format!("UID FETCH 42 {DRAFT_FIELDS}"),
+        "",
+        "OK fetched",
+    ));
+    sessions.push(Session::Commands(missing));
+    sessions.push(Session::Commands(original_draft(REPLY)));
+    sessions.push(Session::Commands(vec![open_drafts("EXAMINE", "READ-ONLY")]));
+    for size in [25_000_001, 123] {
+        sessions.push(Session::Commands(vec![
+            open_drafts("EXAMINE", "READ-ONLY"),
+            exchange(
+                format!("UID FETCH 41 {DRAFT_FIELDS}"),
+                format!("* 1 FETCH (UID 41 RFC822.SIZE {size} BODY[]<0> {{4}}\r\nbody)\r\n"),
+                "OK fetched",
+            ),
+        ]));
+    }
+    let bridge = MockBridge::start(sessions).await;
+    let (client, mut stderr) = bridge.connect_with_files(Some(dir.path())).await;
+    let path = dir.path().join("sentinel-file.bin");
+    for (bytes, validity, reason) in [
+        ("sentinel-data", 9, "did not confirm"),
+        ("second", 9, "did not confirm"),
+        ("third", 9, "did not confirm"),
+        ("fourth", 9, "changed the reply headers"),
+        ("missing", 9, "could not be verified"),
+        ("%PDF-", 9, "duplicate"),
+        ("stale", 10, "UIDVALIDITY changed"),
+        ("oversize", 9, "exceeds 25 MB"),
+        ("truncated", 9, "unexpected IMAP response"),
+    ] {
+        std::fs::write(&path, bytes).unwrap();
+        let args = json!({"uid_validity":validity,"uid":41,"attachments":["sentinel-file.bin"]});
+        let failed = call(&client, "protonmail_update_draft", args).await;
+        assert_eq!(failed.is_error, Some(true));
+        let text = format!("{failed:?}");
+        assert!(text.contains(reason), "{text}");
+        assert!(!text.contains("sentinel"));
+    }
+    bridge.task.await.unwrap();
+    client.cancel().await.unwrap();
+    let mut errors = String::new();
+    timeout(TIME_LIMIT, stderr.read_to_string(&mut errors))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!errors.contains("sentinel"));
+}
+
+#[tokio::test]
+async fn attachments_require_opt_in_and_cannot_be_mixed_with_edits() {
+    // No Bridge command, even LOGIN, is expected for an invalid request.
+    let bridge = MockBridge::start(vec![]).await;
+    let (client, _) = bridge.connect().await;
+    let update = "protonmail_update_draft";
+    for (args, reason) in [
+        (
+            json!({"uid_validity":9,"uid":41,"attachments":["sentinel.bin"]}),
+            "PROTONMAIL_ATTACHMENT_DIR",
+        ),
+        (
+            json!({"uid_validity":9,"uid":41,"attachments":[]}),
+            "Provide a body",
+        ),
+        (
+            json!({"uid_validity":9,"uid":41,"body":"new","attachments":["sentinel.bin"]}),
+            "omit body",
+        ),
+        (
+            json!({"uid_validity":9,"uid":41,"to":[],"attachments":["sentinel.bin"]}),
+            "omit body",
+        ),
+    ] {
+        let failed = call(&client, update, args).await;
+        assert_eq!(failed.is_error, Some(true));
+        let text = format!("{failed:?}");
+        assert!(text.contains(reason), "{text}");
+        assert!(!text.contains("sentinel"));
+    }
+    bridge.task.await.unwrap();
+    client.cancel().await.unwrap();
 }
